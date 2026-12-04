@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.1.7
+
+### Fixed
+- **Engine stuck on "PF counters unavailable … exit status 255" (#13).** When ProBAN's pf
+  tables were missing (pf drops a table that nothing defines, for example after a filter
+  load that didn't include it), the counter poll treated "Table does not exist" as an
+  error. That error holds back the maintenance cycle, including the step that refills the
+  tables, so the engine stayed stuck: bans stopped expiring and the dashboard kept showing
+  the error. A missing table now reads as empty.
+- **Tables recreated without counters.** A ban added to a missing table recreated it
+  without per-address counters, which stalled maintenance the same way. ProBAN now
+  notices a counted table that is missing or has no counters and asks OPNsense to reload
+  the firewall ruleset, which puts the table back as the ruleset defines it (with
+  counters) and keeps its banned addresses. Reloads are rate-limited (10 minutes; 6 hours
+  if a reload didn't fix it). Until then the dashboard shows a warning and everything
+  else keeps running; only escalation from blocked packets pauses for that table.
+- **Clearer pfctl errors.** The dashboard's "PF counters unavailable" message now
+  includes pfctl's own error text.
+
 ## 0.1.6
 
 Updates through OPNsense's own firmware page: ProBAN now has a signed package repository,
