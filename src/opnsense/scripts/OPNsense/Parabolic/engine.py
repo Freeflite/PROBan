@@ -67,6 +67,7 @@ def run_cycle(cfg, c, maintenance=True):
             print(f"ingested fw={nf} suri={ns} | fast bans={len(pending)} backlog={backlog}B", flush=True)
         return
     npf = enforce.poll_counters(cfg, c, now)
+    enforce.repair_tables(cfg, c, now)
     counter_error = store.gs(c, "counter_error")
     if counter_error:
         c.commit()
@@ -92,9 +93,11 @@ def run_cycle(cfg, c, maintenance=True):
     bh = f" blackhole={len(dropped)}" if cfg.blackhole_on else ""
     v6n = f" v6={len(v6set)}" if v6set else ""
     pferr = store.gs(c, "pf_error") if em == "DEGRADED" else ""
+    cwarn = store.gs(c, "counter_warning")
     print(f"ingested fw={nf} suri={ns} pf={npf} | offenders={tot} active={len(active)}{bh}{v6n} "
             f"step={cfg.step} mult={cfg.mult} maxban={int(cfg.maxban)}s decay={int(cfg.damt)}/{int(cfg.dint)}s "
-            f"backlog={backlog}B | {em}" + (f" | pf degraded: {pferr}" if pferr else ""))
+            f"backlog={backlog}B | {em}" + (f" | pf degraded: {pferr}" if pferr else "")
+            + (f" | {cwarn}" if cwarn else ""))
 
 
 def file_signature(path):

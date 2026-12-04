@@ -6,6 +6,16 @@ import subprocess
 
 from . import aggregate, rules, store
 
+# How long to wait before asking OPNsense to reload the filter again when a counted
+# table is missing or has no counters: soon after a reload that fixed it, much later
+# after one that didn't (the ruleset itself doesn't declare the table then).
+REPAIR_RETRY = 600
+REPAIR_BACKOFF = 6 * 3600
+
+
+class NoCounters(ValueError):
+    """The table exists but pf keeps no per-address counters for it."""
+
 
 def parse_counters(output):
     counters = {}
@@ -20,6 +30,10 @@ def parse_counters(output):
             network = None
         if network is not None or not value:
             if address is not None:
+                if cleared is not None and packets is None and not counters:
+                    # "Cleared:" but no In/Block lines: the table was created without
+                    # the counters flag (e.g. by pfctl -T add, not by the ruleset).
+                    raise NoCounters(f"no per-address counters (first entry {address})")
                 if cleared is None or packets is None:
                     raise ValueError(f"missing address counters for {address}")
                 counters[address] = [cleared, packets]
@@ -38,11 +52,24 @@ def parse_counters(output):
     return counters
 
 
-def poll_counters(cfg, connection, now):
-    if not cfg.enabled or cfg.dry_run or not cfg.sources.get("firewall", True):
-        connection.execute("DELETE FROM state WHERE k LIKE 'pf_counters:%'")
-        store.ss(connection, "counter_error", "")
-        return 0
+def table_missing(error):
+    """True when pfctl failed only because the table isn't in pf yet. pf has no table
+    until something defines or fills it (e.g. after a reboot or a firewall reload,
+    before the engine's first add), and pfctl reports that as exit 1 or 255 with
+    "Table does not exist". That is an empty table, not a fault."""
+    return (isinstance(error, subprocess.CalledProcessError)
+            and error.returncode in (1, 255)
+            and any(line in ("pfctl: Table does not exist", "pfctl: Table does not exist.")
+                    for line in (error.stderr or "").splitlines()))
+
+
+def counting(cfg):
+    return cfg.enabled and not cfg.dry_run and cfg.sources.get("firewall", True)
+
+
+def counter_tables(cfg):
+    """The tables behind a block rule, whose per-packet counters drive re-escalation.
+    (Tarpit/honeypot redirects pass traffic, so those tables don't count blocks.)"""
     tables = []
     for table, drop_table, target in (
             (cfg.pf_table, cfg.pf_table_drop, cfg.tarpit_ip),
@@ -54,13 +81,93 @@ def poll_counters(cfg, connection, now):
                 tables.append(table)
             if cfg.blackhole_on:
                 tables.append(drop_table)
+    return tables
+
+
+def pfctl_detail(error):
+    """The useful part of a failed pfctl call: its last stderr line, minus the
+    ALTQ notices every pfctl call prints on kernels without ALTQ."""
+    lines = [line.strip() for line in (getattr(error, "stderr", None) or "").splitlines()
+             if line.strip() and "ALTQ" not in line]
+    return f"{error} ({lines[-1]})" if lines else str(error)
+
+
+def table_flags():
+    """pf table name -> flags from `pfctl -sT -v`, e.g. "-pa-r-C" (a = active,
+    C = per-address counters)."""
+    output = subprocess.run(["pfctl", "-sT", "-v"], capture_output=True, text=True,
+                            check=True, timeout=10).stdout
+    flags = {}
+    for line in output.splitlines():
+        parts = line.split()
+        if len(parts) == 2:
+            flags[parts[1]] = parts[0]
+    return flags
+
+
+def repair_tables(cfg, connection, now):
+    """Restore counted tables that poll_counters() found missing or without counters.
+
+    The tables get both from OPNsense's ruleset (`table <x> counters persist`). If one
+    is gone, or was recreated without counters (`pfctl -T add` makes a plain table),
+    ask OPNsense to reload the filter: that re-declares the table from the ruleset and
+    keeps its addresses. Rate-limited. Returns the tables that are still not right."""
+    wanted = [t for t in store.gs(connection, "table_repair_wanted", "").split(",") if t]
+    if not counting(cfg) or not wanted:
+        store.ss(connection, "table_repair", "")
+        return []
+    if now < float(store.gs(connection, "table_repair_next", "0") or 0):
+        store.ss(connection, "table_repair", ", ".join(wanted))
+        return wanted
+    try:
+        subprocess.run(["configctl", "filter", "reload"], capture_output=True,
+                       text=True, timeout=120)
+        flags = table_flags()
+        bad = [t for t in wanted if not {"a", "C"} <= set(flags.get(t, ""))]
+    except (OSError, subprocess.SubprocessError):
+        bad = wanted
+    store.ss(connection, "table_repair_next", str(now + (REPAIR_BACKOFF if bad else REPAIR_RETRY)))
+    store.ss(connection, "table_repair", ", ".join(bad))
+    print(f"pf tables {', '.join(wanted)} missing or without counters; reloaded the firewall "
+          f"ruleset: {'still not fixed: ' + ', '.join(bad) if bad else 'fixed'}", flush=True)
+    return bad
+
+
+def poll_counters(cfg, connection, now):
+    if not counting(cfg):
+        connection.execute("DELETE FROM state WHERE k LIKE 'pf_counters:%'")
+        store.ss(connection, "counter_error", "")
+        store.ss(connection, "counter_warning", "")
+        store.ss(connection, "table_repair_wanted", "")
+        return 0
     counts = {}
     errors = []
-    for table in tables:
+    warnings = []
+    repair = []
+    for table in counter_tables(cfg):
         try:
             result = subprocess.run(["pfctl", "-t", table, "-v", "-T", "show"],
                                     capture_output=True, text=True, check=True, timeout=10)
             current = parse_counters(result.stdout)
+        except subprocess.CalledProcessError as error:
+            if not table_missing(error):
+                errors.append(f"{table}: {pfctl_detail(error)}")
+                continue
+            # Not created yet, so nothing to count. Treating this as an error stopped
+            # the maintenance cycle before enforce(), the step that creates the table,
+            # so the engine stayed stuck until the table appeared some other way.
+            # The ruleset declares it, though, so it shouldn't be missing: repair.
+            current = {}
+            repair.append(table)
+        except NoCounters as error:
+            # Bans still apply; only re-escalation from blocked packets is off for this
+            # table until repair_tables() gets it reloaded. Not an error: an error holds
+            # back the whole maintenance cycle, and this can last until a reload.
+            # An empty baseline means packets counted once counters return are new.
+            warnings.append(f"{table}: {error}; blocked packets aren't counted until "
+                            f"the firewall ruleset is reloaded")
+            current = {}
+            repair.append(table)
         except (OSError, subprocess.SubprocessError, ValueError) as error:
             errors.append(f"{table}: {error}")
             continue
@@ -82,6 +189,8 @@ def poll_counters(cfg, connection, now):
             reason += " (subnet total)"
         store.record_batch(cfg, connection, address, "pf", reason, now, count)
     store.ss(connection, "counter_error", "; ".join(errors))
+    store.ss(connection, "counter_warning", "; ".join(warnings))
+    store.ss(connection, "table_repair_wanted", ",".join(repair))
     return sum(counts.values())
 
 
@@ -90,9 +199,7 @@ def synctable(table, ips, connection=None, additive=False):
         cur = set(subprocess.run(["pfctl", "-t", table, "-T", "show"],
                                  capture_output=True, text=True, check=True, timeout=10).stdout.split())
     except subprocess.CalledProcessError as error:
-        if error.returncode not in (1, 255) or not any(
-                line in ("pfctl: Table does not exist", "pfctl: Table does not exist.")
-                for line in (error.stderr or "").splitlines()):
+        if not table_missing(error):
             raise
         cur = set()
     desired = set(ips)

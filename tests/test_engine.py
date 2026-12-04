@@ -874,6 +874,47 @@ class PfCounters(unittest.TestCase):
         self.assertEqual(enforce.poll_counters(self.cfg, self.connection, 1120), 100)
         self.assertEqual(store.gs(self.connection, "counter_error"), "")
 
+    def test_missing_table_is_empty_not_an_error(self):
+        # Issue #13: after a reboot/reload pf may not have the table yet. That must not
+        # set counter_error, or the engine skips enforce() and never creates it.
+        for returncode in (1, 255):
+            with self.subTest(returncode=returncode):
+                self.outputs[self.cfg.pf_table] = subprocess.CalledProcessError(
+                    returncode, "pfctl", stderr="No ALTQ support in kernel\npfctl: Table does not exist.\n")
+                self.outputs[self.cfg.pf_table6] = subprocess.CalledProcessError(
+                    returncode, "pfctl", stderr="pfctl: Table does not exist\n")
+                self.assertEqual(enforce.poll_counters(self.cfg, self.connection, 1000), 0)
+                self.assertEqual(store.gs(self.connection, "counter_error"), "")
+        # Once the engine fills it, the first counters are counted as new entries.
+        self.outputs[self.cfg.pf_table] = self.output("203.0.113.7", 40)
+        self.outputs[self.cfg.pf_table6] = ""
+        self.assertEqual(enforce.poll_counters(self.cfg, self.connection, 1060), 40)
+        # Any other pfctl failure is still an error.
+        self.outputs[self.cfg.pf_table] = subprocess.CalledProcessError(
+            255, "pfctl", stderr="pfctl: Permission denied\n")
+        enforce.poll_counters(self.cfg, self.connection, 1120)
+        self.assertIn(self.cfg.pf_table, store.gs(self.connection, "counter_error"))
+
+    def test_table_without_counters_is_a_warning_not_an_error(self):
+        # pfctl -T add recreates a missing table without the counters flag. That must
+        # not hold back maintenance (an error does), only skip counting that table.
+        self.outputs[self.cfg.pf_table] = "   203.0.113.77\n\tCleared:     Fri Dec  4 03:14:04 2026\n"
+        self.assertEqual(enforce.poll_counters(self.cfg, self.connection, 1000), 0)
+        self.assertEqual(store.gs(self.connection, "counter_error"), "")
+        self.assertIn(self.cfg.pf_table, store.gs(self.connection, "counter_warning"))
+        # Counters back (after a filter reload): counted, warning cleared.
+        self.outputs[self.cfg.pf_table] = self.output("203.0.113.77", 12)
+        self.assertEqual(enforce.poll_counters(self.cfg, self.connection, 1060), 12)
+        self.assertEqual(store.gs(self.connection, "counter_warning"), "")
+
+    def test_error_text_includes_pfctl_message(self):
+        self.outputs[self.cfg.pf_table] = subprocess.CalledProcessError(
+            255, "pfctl", stderr="No ALTQ support in kernel\npfctl: Permission denied\n")
+        enforce.poll_counters(self.cfg, self.connection, 1000)
+        error = store.gs(self.connection, "counter_error")
+        self.assertIn("(pfctl: Permission denied)", error)
+        self.assertNotIn("ALTQ", error)
+
     def test_allowlisted_addresses_do_not_gain_hits(self):
         enforce.poll_counters(self.cfg, self.connection, 1000)
         self.outputs[self.cfg.pf_table] = self.output("10.0.0.1", 100)
@@ -936,6 +977,100 @@ class PfCounters(unittest.TestCase):
                          {"203.0.113.7": [None, 0]})
         self.outputs[self.cfg.pf_table] = self.output("203.0.113.7", 30)
         self.assertEqual(enforce.poll_counters(self.cfg, self.connection, 1060), 30)
+
+
+class PfTableRepair(unittest.TestCase):
+    """repair_tables() asks OPNsense to reload the filter when poll_counters() found a
+    counted table missing or without counters (issue #13), rate-limited."""
+
+    GOOD = "-pa-r-C\tparabolic_block\n-pa-r-C\tparabolic_block6\n"
+    GONE = "-pa-r-C\tparabolic_block6\n"
+
+    def setUp(self):
+        self.cfg = make_cfg(dry_run=False)
+        self.connection = store.db(self.cfg)
+        self.addCleanup(self.connection.close)
+        self.flags = self.GOOD   # what `pfctl -sT -v` shows after a reload
+        self.reloads = 0
+        patch("proban.enforce.subprocess.run", side_effect=self.fake_run).start()
+        patch("builtins.print").start()
+        self.addCleanup(patch.stopall)
+
+    def fake_run(self, command, **kwargs):
+        if command[:2] == ["configctl", "filter"]:
+            self.reloads += 1
+            return subprocess.CompletedProcess(command, 0, stdout="OK\n", stderr="")
+        self.assertEqual(command, ["pfctl", "-sT", "-v"])
+        return subprocess.CompletedProcess(command, 0, stdout=self.flags, stderr="")
+
+    def want(self, *tables):
+        store.ss(self.connection, "table_repair_wanted", ",".join(tables))
+
+    def test_nothing_wanted_means_no_reload(self):
+        self.assertEqual(enforce.repair_tables(self.cfg, self.connection, 1000), [])
+        self.assertEqual(self.reloads, 0)
+
+    def test_reload_restores_the_table(self):
+        self.want("parabolic_block")
+        self.assertEqual(enforce.repair_tables(self.cfg, self.connection, 1000), [])
+        self.assertEqual(self.reloads, 1)
+        self.assertEqual(store.gs(self.connection, "table_repair"), "")
+
+    def test_reload_is_checked_for_active_and_counters(self):
+        for flags in (self.GONE, "-pa-r--\tparabolic_block\n", "-----r-C\tparabolic_block\n"):
+            with self.subTest(flags=flags):
+                self.connection.execute("DELETE FROM state WHERE k='table_repair_next'")
+                self.flags = flags
+                self.want("parabolic_block")
+                self.assertEqual(enforce.repair_tables(self.cfg, self.connection, 1000), ["parabolic_block"])
+                self.assertEqual(store.gs(self.connection, "table_repair"), "parabolic_block")
+
+    def test_reloads_are_rate_limited_and_back_off_when_they_dont_help(self):
+        self.flags = self.GONE
+        self.want("parabolic_block")
+        enforce.repair_tables(self.cfg, self.connection, 1000)
+        enforce.repair_tables(self.cfg, self.connection, 1000 + enforce.REPAIR_RETRY)
+        self.assertEqual(self.reloads, 1)
+        enforce.repair_tables(self.cfg, self.connection, 1000 + enforce.REPAIR_BACKOFF)
+        self.assertEqual(self.reloads, 2)
+
+    def test_quick_retry_after_a_reload_that_worked(self):
+        self.want("parabolic_block")
+        enforce.repair_tables(self.cfg, self.connection, 1000)
+        enforce.repair_tables(self.cfg, self.connection, 1000 + enforce.REPAIR_RETRY - 1)
+        self.assertEqual(self.reloads, 1)
+        enforce.repair_tables(self.cfg, self.connection, 1000 + enforce.REPAIR_RETRY)
+        self.assertEqual(self.reloads, 2)
+
+    def test_nothing_happens_when_not_enforcing(self):
+        self.want("parabolic_block")
+        for overrides in ({"dry_run": True}, {"enabled": False}, {"sources": {"firewall": False}}):
+            with self.subTest(overrides=overrides):
+                cfg = make_cfg(**overrides) if "dry_run" in overrides else make_cfg(dry_run=False, **overrides)
+                self.assertEqual(enforce.repair_tables(cfg, self.connection, 1000), [])
+        self.assertEqual(self.reloads, 0)
+
+    def test_poll_flags_missing_and_counterless_tables_only(self):
+        outputs = {
+            self.cfg.pf_table: subprocess.CalledProcessError(255, "pfctl", stderr="pfctl: Table does not exist.\n"),
+            self.cfg.pf_table6: "   2001:db8::1\n\tCleared:     Fri Dec  4 03:14:04 2026\n",
+        }
+
+        def run_pfctl(command, **kwargs):
+            output = outputs[command[2]]
+            if isinstance(output, Exception):
+                raise output
+            return subprocess.CompletedProcess(command, 0, stdout=output, stderr="")
+
+        with patch("proban.enforce.subprocess.run", side_effect=run_pfctl):
+            enforce.poll_counters(self.cfg, self.connection, 1000)
+        self.assertEqual(store.gs(self.connection, "table_repair_wanted"),
+                         f"{self.cfg.pf_table},{self.cfg.pf_table6}")
+        outputs[self.cfg.pf_table] = ""
+        outputs[self.cfg.pf_table6] = subprocess.CalledProcessError(1, "pfctl", stderr="pfctl: Permission denied\n")
+        with patch("proban.enforce.subprocess.run", side_effect=run_pfctl):
+            enforce.poll_counters(self.cfg, self.connection, 1060)
+        self.assertEqual(store.gs(self.connection, "table_repair_wanted"), "")
 
 
 class PfTableSync(unittest.TestCase):

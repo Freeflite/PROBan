@@ -47,6 +47,10 @@ class OverviewController extends \OPNsense\Base\ApiControllerBase
             while ($x = $r->fetchArray(SQLITE3_ASSOC)) $levels[(string)$x['level']] = (int)$x['c'];
             $tamper = (string)@$db->querySingle("SELECT v FROM state WHERE k='tamper'");
             $counterError = (string)$db->querySingle("SELECT v FROM state WHERE k='counter_error'");
+            // A table without per-address counters is a warning in the engine (it keeps
+            // running), but the dashboard shows it in the same "PF counters unavailable" box.
+            $counterWarning = (string)@$db->querySingle("SELECT v FROM state WHERE k='counter_warning'");
+            $counterError = implode('; ', array_filter([$counterError, $counterWarning], 'strlen'));
             $pfError = (string)$db->querySingle("SELECT v FROM state WHERE k='pf_error'");
             $eventHits = $this->eventHits($db);
             // Display metadata for the dashboard: the firewall's own time zone (so it can
