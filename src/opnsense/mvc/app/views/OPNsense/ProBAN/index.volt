@@ -6,6 +6,7 @@
 </div>
 <div id="pbTamper" class="alert alert-danger" style="display:none;"><i class="fa fa-exclamation-triangle"></i> <b>{{ lang._('TAMPER DETECTED') }}</b> &mdash; {{ lang._('the tarpit redirect was pointed at a public IP') }} (<span id="pbTamperIp"></span>). {{ lang._('The block table has been flushed to prevent outbound reflection. Fix the target to a private/LAN address in Settings.') }}</div>
 <div id="pbRefreshError" class="alert alert-warning" role="status" style="display:none;"><i class="fa fa-exclamation-triangle"></i> {{ lang._('Dashboard refresh delayed. The last available data is retained.') }}</div>
+<div id="pbWanWarn" class="alert alert-warning" style="display:none;"><i class="fa fa-exclamation-triangle"></i> <b>{{ lang._('Not reading blocked traffic') }}</b>: <span id="pbWanWarnText"></span></div>
 <div id="pbCounterError" class="alert alert-warning" style="display:none;"><i class="fa fa-exclamation-triangle"></i> <b>{{ lang._('PF counters unavailable') }}</b>: <span id="pbCounterErrorText"></span></div>
 <div id="pbPfError" class="alert alert-warning" style="display:none;"><i class="fa fa-exclamation-triangle"></i> <b>{{ lang._('Firewall enforcement degraded') }}</b> &mdash; {{ lang._('pf table updates are failing, so active blocks may be stale. Detection and the offender database are unaffected and the engine keeps retrying each cycle.') }} <span id="pbPfErrorText"></span></div>
 <div class="row">
@@ -119,6 +120,16 @@
       <div id="pbEnforceWarn" class="alert alert-danger" style="display:none;padding:6px 10px;margin:6px 0 0;font-size:12px;"><i class="fa fa-exclamation-triangle"></i> {{ lang._('This will actively DROP traffic from listed offenders on the WAN.') }}</div>
     </div>
     <div class="pb-sect">
+      <div class="h">{{ lang._('WAN interfaces') }}</div>
+      <label class="radio-inline"><input type="radio" name="pbWanMode" value="auto"> <b>{{ lang._('Automatic') }}</b> <small class="text-muted">{{ lang._('(recommended)') }}</small></label>
+      <label class="radio-inline"><input type="radio" name="pbWanMode" value="manual"> <b>{{ lang._('Manual') }}</b></label>
+      <table class="table table-condensed" id="pbWanTable" style="margin:8px 0 4px;font-size:12px;">
+        <thead><tr><th style="width:24px;"></th><th>{{ lang._('Interface') }}</th><th>{{ lang._('Blocked internet traffic') }}</th><th>{{ lang._('Now') }}</th></tr></thead>
+        <tbody><tr><td colspan="4" class="text-muted">{{ lang._('Loading…') }}</td></tr></tbody>
+      </table>
+      <small class="text-muted" id="pbWanHelp"></small>
+    </div>
+    <div class="pb-sect">
       <div class="h">{{ lang._('Action for blocked IPs') }}</div>
       <label class="radio-inline"><input type="radio" name="pbAction" value="drop"> <b>{{ lang._('Drop') }}</b> <small class="text-muted">{{ lang._('(silent black-hole)') }}</small></label>
       <label class="radio-inline"><input type="radio" name="pbAction" value="tarpit"> <b>{{ lang._('Tarpit') }}</b> <small class="text-muted">{{ lang._('(redirect into the pit)') }}</small></label>
@@ -201,7 +212,6 @@
         <div class="col-xs-6"><label for="pbV6Agg" style="font-size:11px;" title="{{ lang._('Distinct banned /128s before a whole-/64 ban. 0 disables aggregation; safest for shared-hosting /64s. Allowlist overlaps always prevent subnet bans.') }}">{{ lang._('IPv6 /64 aggregation threshold') }}</label><input type="number" min="0" max="65536" class="form-control input-sm" id="pbV6Agg" value="4"></div>
       </div>
       <div class="row" style="margin-top:8px;">
-        <div class="col-xs-6"><label style="font-size:11px;">{{ lang._('WAN interface device') }} <small class="text-muted">{{ lang._('(filter-log parsing)') }}</small></label><input type="text" class="form-control input-sm" id="pbWanIf" placeholder="vtnet1"></div>
         <div class="col-xs-6"><label style="font-size:11px;">{{ lang._('Protected ports') }} <small class="text-muted">{{ lang._('(ignore for probes/knocks, e.g. OpenVPN TCP)') }}</small></label><input type="text" class="form-control input-sm" id="pbProtPorts" placeholder="1194, 443"></div>
       </div>
       <div class="checkbox" style="margin-top:12px;"><label><input type="checkbox" id="pbSuriPriority"> {{ lang._('Priority bans for Suricata alerts') }}</label></div>
@@ -286,7 +296,17 @@ PROBAN.T = {
   demoPurging: "{{ lang._('Purging…') }}",
   demoSeeded: "{{ lang._('Seeded %N% synthetic offenders (%A% active) — %T% total.') }}",
   demoPurged: "{{ lang._('Purged %N% synthetic offenders.') }}",
-  demoFailed: "{{ lang._('Demo action failed') }}"
+  demoFailed: "{{ lang._('Demo action failed') }}",
+  wanAutoHelp: "{{ lang._('Automatic watches every interface that faces the internet: the WAN, plus any interface with an upstream gateway or a DHCP/PPPoE address (a second or failover WAN too). VPN interfaces are left out.') }}",
+  wanManualHelp: "{{ lang._('Manual watches only the interfaces ticked here. Tick the ones that receive traffic from the internet; the counts show where blocked internet traffic is actually arriving.') }}",
+  wanNone: "{{ lang._('none in the last hour') }}",
+  wanHour: "{{ lang._('%N% in the last hour') }}",
+  wanLast: "{{ lang._('last %T% ago') }}",
+  wanWatching: "{{ lang._('watching') }}",
+  wanFacing: "{{ lang._('internet-facing') }}",
+  wanDisabled: "{{ lang._('disabled') }}",
+  wanNoneAssigned: "{{ lang._('No assigned interfaces found.') }}",
+  wanPickOne: "{{ lang._('Pick at least one WAN interface, or switch to Automatic.') }}"
 };
 </script>
 <script src="{{ cache_safe('/ui/js/proban/format.js') }}"></script>

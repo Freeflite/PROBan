@@ -126,9 +126,12 @@ namespace {
     }
 
     $root = dirname(__DIR__);
+    define('PROBAN_WAN_FILE', tempnam(sys_get_temp_dir(), 'proban-wan'));
     require $root . '/src/opnsense/mvc/app/library/OPNsense/ProBAN/Helper.php';
     require $root . '/src/etc/inc/plugins.inc.d/proban.inc';
-    $config = ['OPNsense' => ['proban' => ['general' => ['enabled' => '1', 'action' => 'drop']]]];
+    $config = ['OPNsense' => ['proban' => ['general' => ['enabled' => '1', 'action' => 'drop']]],
+               'interfaces' => ['wan' => ['if' => 'vtnet1', 'enable' => '1', 'ipaddr' => 'dhcp'],
+                                'lan' => ['if' => 'vtnet0', 'enable' => '1', 'ipaddr' => '192.168.1.1']]];
     $firewall = new \OPNsense\Firewall\Plugin();
     proban_firewall($firewall);
     check(count($firewall->filters) === 2, 'Both address families need block rules');
@@ -161,6 +164,24 @@ namespace {
             check($filter['priority'] === 0 && $filter['rule']['quick'] && !$filter['rule']['log'], 'UDP drops must remain early, quick and quiet');
         }
     }
+
+    // The tarpit redirect goes on every watched interface, and the hook hands the engine
+    // the same list (wan.json). A second internet-facing uplink is watched automatically.
+    $tarpit = ['enabled' => '1', 'action' => 'tarpit', 'tarpit_ip' => '10.66.66.10'];
+    $config['interfaces']['opt1'] = ['if' => 'ue0', 'enable' => '1', 'ipaddr' => 'dhcp', 'descr' => 'Starlink'];
+    foreach ([[[], ['wan', 'opt1'], ['vtnet1', 'ue0']],
+              [['wan_mode' => 'manual', 'wan_interfaces' => 'lan'], ['lan'], ['vtnet0']],
+              [['wan_mode' => 'manual', 'wan_interfaces' => ''], [], []]] as [$choice, $names, $devices]) {
+        $config['OPNsense']['proban']['general'] = $tarpit + $choice;
+        $firewall = new \OPNsense\Firewall\Plugin();
+        proban_firewall($firewall);
+        check(array_column(array_column($firewall->forwards, 'rule'), 'interface') === $names,
+              'The tarpit redirect must cover exactly the watched interfaces');
+        $written = json_decode(file_get_contents(PROBAN_WAN_FILE), true);
+        check($written['interfaces'] === $names && $written['devices'] === $devices,
+              'wan.json must tell the engine the same interfaces');
+    }
+    unset($config['interfaces']['opt1']);
     $config['OPNsense']['proban']['general'] = ['enabled' => '1', 'action' => 'drop'];
 
     $source = file_get_contents($root . '/src/opnsense/mvc/app/controllers/OPNsense/ProBAN/Api/OverviewController.php');
@@ -174,6 +195,7 @@ namespace {
         $database->exec('CREATE TABLE offenders(ip TEXT,hits INT,last_seen INT,ban_secs REAL,level INT,blocked_until INT,reasons TEXT)');
         $database->exec('CREATE TABLE state(k TEXT PRIMARY KEY,v TEXT)');
         $database->exec("INSERT INTO state VALUES('counter_error','test counter warning')");
+        $database->exec("INSERT INTO state VALUES('wan_warning','test wan warning')");
         $database->exec('CREATE TABLE events(ts INT,ip TEXT,source TEXT,reason TEXT' . ($weighted ? ',hits INT NOT NULL DEFAULT 1' : '') . ')');
         $now = time();
         $database->exec("INSERT INTO offenders VALUES('203.0.113.7',251,{$now},5000,5," . ($now + 10000) . ",'pf:250 blocked packets')");
@@ -194,6 +216,7 @@ namespace {
         $stats = $controller->statsAction();
         check($stats['events24h'] === $expected, '24-hour totals must include weighted hits and support old databases');
         check($stats['counter_error'] === 'test counter warning', 'Counter errors must reach the GUI');
+        check($stats['wan_warning'] === 'test wan warning', 'WAN warnings must reach the GUI');
         $timeline = $controller->timelineAction(60, 3600, $now + 1);
         check(array_sum(array_column($timeline['buckets'], 'c')) === $expected, 'Timeline must sum hits');
         $events = $controller->eventsAction('203.0.113.7');

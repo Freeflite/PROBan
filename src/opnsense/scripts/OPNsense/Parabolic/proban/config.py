@@ -20,6 +20,25 @@ class Cfg:
         self.fwlog = g("fwlog", "/var/log/filter/latest.log")
         self.eve = g("eve", "")
         self.wan_if = g("wan_if", "")
+        # Which filter-log interfaces to read. The firewall hook works this out from
+        # Settings -> WAN interfaces (Automatic/Manual) and the assigned interfaces, and
+        # writes it to wan.json on every filter reload; load() puts it under "wan". Before
+        # the first reload after an upgrade, fall back to the old hand-typed device.
+        wan = d.get("wan")
+        if isinstance(wan, dict) and isinstance(wan.get("devices"), list):
+            self.wan_source = "watch"
+            self.wan_mode = "manual" if wan.get("mode") == "manual" else "auto"
+            self.wan_devices = frozenset(str(x) for x in wan["devices"] if x)
+            known = wan.get("all") if isinstance(wan.get("all"), list) else []
+        else:
+            self.wan_source = "legacy" if self.wan_if else "none"
+            self.wan_mode = "manual"
+            self.wan_devices = frozenset([self.wan_if] if self.wan_if else [])
+            known = []
+        self.wan_labels = {}
+        for row in known:
+            if isinstance(row, dict) and row.get("device"):
+                self.wan_labels[str(row["device"])] = f"{row.get('descr') or row.get('name') or row['device']} ({row['device']})"
         self.tarpit_ip = g("tarpit_ip", "")
         self.tarpit_ports = g("tarpit_ports", "")
         self.tarpit_port_set = Cfg._parse_port_set(self.tarpit_ports)
@@ -102,6 +121,18 @@ class Cfg:
 
 
 def load(base):
-    """Load config.json from the engine's directory. The caller handles a torn read."""
+    """Load config.json from the engine's directory, plus wan.json (the watched interfaces,
+    written by the firewall hook) when it exists. The caller handles a torn read."""
     with open(os.path.join(base, "config.json")) as f:
-        return Cfg(json.load(f))
+        settings = json.load(f)
+    try:
+        with open(os.path.join(base, "wan.json")) as f:
+            settings["wan"] = json.load(f)
+    except (OSError, ValueError):
+        pass
+    return Cfg(settings)
+
+
+def wan_label(cfg, device):
+    """'WAN (igc0)' for a device the firewall hook told us about, else the bare device."""
+    return cfg.wan_labels.get(device, device)

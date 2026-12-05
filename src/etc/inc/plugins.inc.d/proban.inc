@@ -44,10 +44,17 @@ function proban_add_alias_if_not_exist($name, $descr, $proto = 'IPv4')
 
 // Register the rdr+pass rules that send an offender table into the tarpit/honeypot,
 // for one address family. Shared by v4 and v6 so the two can't drift.
-function proban_register_tarpit(Plugin $fw, $ipprotocol, $from_alias, $target, array $ports)
+function proban_register_tarpit(Plugin $fw, $ipprotocol, $from_alias, $target, array $ports, array $interfaces)
+{
+    foreach ($interfaces as $interface) {
+        proban_register_tarpit_on($fw, $interface, $ipprotocol, $from_alias, $target, $ports);
+    }
+}
+
+function proban_register_tarpit_on(Plugin $fw, $interface, $ipprotocol, $from_alias, $target, array $ports)
 {
     $base = array(
-        'interface'  => 'wan',
+        'interface'  => $interface,
         'ipprotocol' => $ipprotocol,
         'protocol'   => 'tcp',
         'from'       => $from_alias,
@@ -94,11 +101,12 @@ function proban_register_block(Plugin $fw, $ipprotocol, $from_alias, $descr, $pr
 // Apply ProBAN's rules for a single address family: rdr+pass into the tarpit (plus the
 // post-max blackhole drop) when a private target is set, otherwise a plain block.
 function proban_apply_family(Plugin $fw, $ipprotocol, $proto, $block_alias, $block_descr,
-                             $drop_alias, $drop_descr, $tarpit_ok, $target, array $ports, $blackhole, $block_udp = false)
+                             $drop_alias, $drop_descr, $tarpit_ok, $target, array $ports, $blackhole,
+                             $block_udp, array $interfaces)
 {
     proban_add_alias_if_not_exist($block_alias, $block_descr . ' (populated by the engine)', $proto);
     if ($tarpit_ok) {
-        proban_register_tarpit($fw, $ipprotocol, '<' . $block_alias . '>', $target, $ports);
+        proban_register_tarpit($fw, $ipprotocol, '<' . $block_alias . '>', $target, $ports, $interfaces);
         if ($block_udp) {
             proban_register_block($fw, $ipprotocol, '<' . $block_alias . '>', $block_descr . ' (UDP)', 'udp');
         }
@@ -108,6 +116,25 @@ function proban_apply_family(Plugin $fw, $ipprotocol, $proto, $block_alias, $blo
         }
     } else {
         proban_register_block($fw, $ipprotocol, '<' . $block_alias . '>', $block_descr);
+    }
+}
+
+// Hand the engine its interface list. Written atomically (rename) so the engine never
+// reads half a file, and only when it changed.
+if (!defined('PROBAN_WAN_FILE')) {
+    define('PROBAN_WAN_FILE', '/usr/local/opnsense/scripts/OPNsense/Parabolic/wan.json');
+}
+
+function proban_write_wan_watch(array $watch)
+{
+    $path = PROBAN_WAN_FILE;
+    $json = json_encode($watch, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL;
+    if (@file_get_contents($path) === $json) {
+        return;
+    }
+    $tmp = $path . '.tmp';
+    if (@file_put_contents($tmp, $json) !== false) {
+        @rename($tmp, $path);
     }
 }
 
@@ -132,13 +159,21 @@ function proban_firewall(Plugin $fw)
     $block_udp = (($general['detect_udp'] ?? '0') === '1' || ($general['detect_portscan'] ?? '0') === '1');
     $can_tarpit = (!$dry_run && $action === 'tarpit');
 
+    // Which interfaces face the internet (Settings -> WAN interfaces). The engine reads the
+    // same list from wan.json to know which filter-log lines to count, and the tarpit
+    // redirect goes on each of them. Written on every filter reload, so a reassigned or
+    // added WAN is picked up without touching ProBAN's settings.
+    $watch = Helper::wanWatch($general, $config['interfaces'] ?? []);
+    proban_write_wan_watch($watch);
+
     // IPv4
     $tarpit_ip = $general['tarpit_ip'] ?? '';
     proban_apply_family(
         $fw, 'inet', 'IPv4',
         'parabolic_block', 'ProBAN block',
         'parabolic_drop', 'ProBAN blackhole (post-max drop)',
-        $can_tarpit && Helper::isPrivateTarget($tarpit_ip), $tarpit_ip, $ports, $blackhole, $block_udp
+        $can_tarpit && Helper::isPrivateTarget($tarpit_ip), $tarpit_ip, $ports, $blackhole, $block_udp,
+        $watch['interfaces']
     );
 
     // IPv6 -- identical treatment; tarpit/honeypot only when a private v6 target is set.
@@ -147,7 +182,8 @@ function proban_firewall(Plugin $fw)
         $fw, 'inet6', 'IPv6',
         'parabolic_block6', 'ProBAN block (IPv6)',
         'parabolic_drop6', 'ProBAN blackhole IPv6 (post-max drop)',
-        $can_tarpit && Helper::isPrivateTarget($tarpit_ip6), $tarpit_ip6, $ports, $blackhole, $block_udp
+        $can_tarpit && Helper::isPrivateTarget($tarpit_ip6), $tarpit_ip6, $ports, $blackhole, $block_udp,
+        $watch['interfaces']
     );
 }
 

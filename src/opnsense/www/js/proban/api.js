@@ -15,6 +15,7 @@ PROBAN.api = {
     },
     settingsGet: function (cb) { ajaxGet('/api/proban/settings/get', {}, cb); },
     settingsSet: function (payload, cb) { ajaxCall('/api/proban/settings/set', payload, cb); },
+    wanInterfaces: function (cb) { ajaxGet('/api/proban/settings/interfaces', {}, cb); },
     demoSeed: function (count, cb) { ajaxCall('/api/proban/demo/seed', {count: count}, cb); },
     demoPurge: function (cb) { ajaxCall('/api/proban/demo/purge', {}, cb); }
 };

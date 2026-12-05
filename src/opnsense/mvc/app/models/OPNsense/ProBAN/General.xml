@@ -1,7 +1,7 @@
 <model>
     <mount>//OPNsense/proban/general</mount>
     <description>ProBAN progressive-ban settings</description>
-    <version>0.1.1</version>
+    <version>0.1.2</version>
     <items>
         <enabled type="BooleanField">
             <Default>1</Default>
@@ -11,6 +11,21 @@
             <Default>1</Default>
             <Required>Y</Required>
         </dry_run>
+        <!-- Which interfaces face the internet: auto = every internet-facing interface
+             (Helper::interfaceRows), manual = the ones picked in wan_interfaces. -->
+        <wan_mode type="OptionField">
+            <Default>auto</Default>
+            <Required>Y</Required>
+            <OptionValues>
+                <auto>Automatic</auto>
+                <manual>Manual</manual>
+            </OptionValues>
+        </wan_mode>
+        <wan_interfaces type="InterfaceField">
+            <Multiple>Y</Multiple>
+        </wan_interfaces>
+        <!-- Before 0.1.8: a single device name typed by hand. Only read by the M0_1_2
+             migration (and by an engine still running an older config.json). -->
         <wan_if type="TextField">
             <Mask>/^[0-9a-zA-Z._]{1,32}$/</Mask>
             <ValidationMessage>Enter the WAN interface device name the engine reads from the filter log (e.g. vtnet1, igb0). Use the physical untrusted uplink, not a WireGuard interface.</ValidationMessage>

@@ -36,6 +36,113 @@ class Helper
         return filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false;
     }
 
+    /** IPv4 address types that mean the interface gets its address (and gateway) upstream. */
+    const DYNAMIC_V4 = ['dhcp', 'pppoe', 'pptp', 'l2tp', 'ppp'];
+    /** IPv6 address types that mean the same; 6rd/6to4 also add a `<name>_stf` tunnel device. */
+    const DYNAMIC_V6 = ['dhcp6', 'slaac', '6rd', '6to4'];
+    /** Device prefixes of VPN/tunnel interfaces: listed, but never picked automatically. */
+    const TUNNEL_PREFIXES = ['wg', 'ovpn', 'ipsec', 'tun', 'gif', 'gre'];
+    /** Device prefixes of host-internal interfaces, which never carry internet traffic: not listed. */
+    const INTERNAL_PREFIXES = ['lo', 'enc', 'pflog', 'pfsync'];
+
+    /**
+     * Describe the assigned interfaces (config.xml <interfaces>, as an array) for the WAN
+     * picker: one row per interface with its pf device(s) and whether Automatic mode treats
+     * it as internet-facing. An interface is internet-facing when it is enabled, is not a
+     * VPN/tunnel, and either is the `wan` assignment, gets its address upstream
+     * (DHCP/PPPoE/...; DHCPv6/SLAAC/6rd/6to4), or has an upstream gateway configured.
+     * That is the same picture OPNsense uses for its own gateways, so a second WAN
+     * (failover, multi-WAN) is picked up too.
+     */
+    public static function interfaceRows($interfaces)
+    {
+        $rows = [];
+        foreach ((array)$interfaces as $name => $cfg) {
+            if (!is_array($cfg) || empty($cfg['if'])) {
+                continue;
+            }
+            $device = (string)$cfg['if'];
+            foreach (self::INTERNAL_PREFIXES as $prefix) {
+                if (strpos($device, $prefix) === 0) {
+                    continue 2;
+                }
+            }
+            $devices = [$device];
+            $v4 = (string)($cfg['ipaddr'] ?? '');
+            $v6 = (string)($cfg['ipaddrv6'] ?? '');
+            if (in_array($v6, ['6rd', '6to4'], true)) {
+                $devices[] = $name . '_stf';
+            }
+            $tunnel = false;
+            foreach (self::TUNNEL_PREFIXES as $prefix) {
+                if (strpos($device, $prefix) === 0) {
+                    $tunnel = true;
+                    break;
+                }
+            }
+            $enabled = !empty($cfg['enable']);
+            $upstream = $name === 'wan'
+                || in_array($v4, self::DYNAMIC_V4, true)
+                || in_array($v6, self::DYNAMIC_V6, true)
+                || !empty($cfg['gateway'])
+                || !empty($cfg['gatewayv6']);
+            $rows[] = [
+                'name' => (string)$name,
+                'descr' => (string)($cfg['descr'] ?? '') !== '' ? (string)$cfg['descr'] : strtoupper((string)$name),
+                'device' => $device,
+                'devices' => $devices,
+                'enabled' => $enabled,
+                'auto' => $enabled && !$tunnel && $upstream,
+            ];
+        }
+        return $rows;
+    }
+
+    /**
+     * The interface names ProBAN watches: Automatic mode = every internet-facing interface
+     * (see interfaceRows), Manual mode = the ones picked in Settings that still exist.
+     */
+    public static function watchedNames($general, $interfaces)
+    {
+        $rows = self::interfaceRows($interfaces);
+        if (((string)($general['wan_mode'] ?? 'auto')) === 'manual') {
+            $picked = preg_split('/[,\s]+/', (string)($general['wan_interfaces'] ?? ''), -1, PREG_SPLIT_NO_EMPTY);
+            $known = array_column($rows, 'name');
+            return array_values(array_filter($picked, function ($name) use ($known) {
+                return in_array($name, $known, true);
+            }));
+        }
+        return array_values(array_column(array_filter($rows, function ($row) {
+            return $row['auto'];
+        }), 'name'));
+    }
+
+    /**
+     * What the engine reads to know where to look in the filter log (wan.json): the mode,
+     * the watched interfaces and their devices, plus every assigned interface so the
+     * engine can name the one blocked traffic actually arrives on.
+     */
+    public static function wanWatch($general, $interfaces)
+    {
+        $watched = self::watchedNames($general, $interfaces);
+        $devices = [];
+        $all = [];
+        foreach (self::interfaceRows($interfaces) as $row) {
+            foreach ($row['devices'] as $device) {
+                $all[] = ['name' => $row['name'], 'descr' => $row['descr'], 'device' => $device];
+                if (in_array($row['name'], $watched, true)) {
+                    $devices[] = $device;
+                }
+            }
+        }
+        return [
+            'mode' => ((string)($general['wan_mode'] ?? 'auto')) === 'manual' ? 'manual' : 'auto',
+            'interfaces' => $watched,
+            'devices' => array_values(array_unique($devices)),
+            'all' => $all,
+        ];
+    }
+
     /**
      * Parse a "22,23 443" port string into a de-duplicated, ordered list of valid
      * ints (1-65535). Rejected tokens are appended to &$invalid for error reporting.

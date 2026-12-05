@@ -55,6 +55,7 @@ jobs:
             set -e
             python3.13 -m unittest discover -s tests
             php tests/test_overview.php
+            php tests/test_helper.php
             sh tools/build-package.sh dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

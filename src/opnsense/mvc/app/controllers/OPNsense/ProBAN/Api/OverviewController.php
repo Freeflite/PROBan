@@ -52,6 +52,7 @@ class OverviewController extends \OPNsense\Base\ApiControllerBase
             $counterWarning = (string)@$db->querySingle("SELECT v FROM state WHERE k='counter_warning'");
             $counterError = implode('; ', array_filter([$counterError, $counterWarning], 'strlen'));
             $pfError = (string)$db->querySingle("SELECT v FROM state WHERE k='pf_error'");
+            $wanWarning = (string)@$db->querySingle("SELECT v FROM state WHERE k='wan_warning'");
             $eventHits = $this->eventHits($db);
             // Display metadata for the dashboard: the firewall's own time zone (so it can
             // optionally pin all timestamps to firewall time), the chosen time source, and
@@ -66,6 +67,7 @@ class OverviewController extends \OPNsense\Base\ApiControllerBase
                 "tamper" => $tamper,
                 "counter_error" => $counterError,
                 "pf_error" => $pfError,
+                "wan_warning" => $wanWarning,
                 "tz" => @date_default_timezone_get() ?: "UTC",
                 "time_source" => ((string)$g->time_source === "browser") ? "browser" : "firewall",
                 "retention_days" => (int)((string)$g->event_retention_days),

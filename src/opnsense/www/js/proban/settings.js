@@ -3,6 +3,41 @@ window.PROBAN = window.PROBAN || {};
 PROBAN.settings = (function () {
     var fmt = PROBAN.fmt, api = PROBAN.api, validate = PROBAN.validate, T = PROBAN.T || {};
     var pbTip = '', pbTports = '';   // last-loaded tarpit target/ports (fallback when the field is blank)
+    var wanRows = [], wanPicks = [];  // assigned interfaces from the API; the Manual picks in this dialog
+
+    function wanMode() { return $('input[name=pbWanMode]:checked').val() === 'manual' ? 'manual' : 'auto'; }
+    function wanAuto() { return wanRows.filter(function (row) { return row.auto; }).map(function (row) { return row.name; }); }
+    // One row per assigned interface: tick box (live in Manual, showing Automatic's choice
+    // otherwise), name + device + tags, blocked internet traffic seen on it, and whether
+    // the running engine is watching it right now.
+    function renderWan() {
+        var manual = wanMode() === 'manual', $body = $('#pbWanTable tbody').empty();
+        var now = Math.floor(Date.now() / 1000);
+        $('#pbWanHelp').text(manual ? T.wanManualHelp : T.wanAutoHelp);
+        if (!wanRows.length) {
+            $body.append($('<tr>').append($('<td colspan="4" class="text-muted">').text(T.wanNoneAssigned)));
+            return;
+        }
+        wanRows.forEach(function (row) {
+            var checked = manual ? wanPicks.indexOf(row.name) >= 0 : row.auto;
+            var $box = $('<input type="checkbox" class="pb-wan-pick">').prop('checked', checked).prop('disabled', !manual).attr('data-name', row.name);
+            var $name = $('<td>').append($('<b>').text(row.descr), ' ', $('<span class="text-muted">').text(row.device));
+            if (row.auto) $name.append(' ', $('<span class="label label-info">').text(T.wanFacing));
+            if (!row.enabled) $name.append(' ', $('<span class="label label-default">').text(T.wanDisabled));
+            var activity = row.blocked_hour > 0 ? T.wanHour.replace('%N%', row.blocked_hour) : T.wanNone;
+            if (row.last_blocked) activity += ' · ' + T.wanLast.replace('%T%', fmt.fmtDur(Math.max(1, now - row.last_blocked)));
+            var $now = $('<td>');
+            if (row.engine) $now.append($('<span class="label label-success">').text(T.wanWatching));
+            $body.append($('<tr>').toggleClass('text-muted', !row.enabled).append($('<td>').append($box), $name, $('<td>').text(activity), $now));
+        });
+    }
+    function loadWan(d) {
+        wanPicks = (d.wan_interfaces || []).slice();
+        $('input[name=pbWanMode][value=' + (d.wan_mode === 'manual' ? 'manual' : 'auto') + ']').prop('checked', true);
+        wanRows = [];
+        $('#pbWanTable tbody').empty().append($('<tr>').append($('<td colspan="4" class="text-muted">').text('…')));
+        api.wanInterfaces(function (r) { wanRows = (r && r.interfaces) || []; renderWan(); });
+    }
 
     function updateActionUI() { $('#pbTarpitCfg').toggle($('input[name=pbAction]:checked').val() === 'tarpit'); }
     function updateEnforceWarn() { $('#pbEnforceWarn').toggle($('#pbEnforce').prop('checked') && $('#pbEnabled').prop('checked')); }
@@ -52,7 +87,7 @@ PROBAN.settings = (function () {
             $('#pbSuriMinimum').val(d.suricata_priority_secs || 1800);
             $('#pbSuriSids').val(d.suricata_priority_sids || '');
             pbTip = d.tarpit_ip || ''; pbTports = (d.tarpit_ports != null ? d.tarpit_ports : '');
-            $('#pbWanIf').val(d.wan_if || '');
+            loadWan(d);
             $('#pbProtPorts').val(d.protected_ports || '');
             $('input[name=pbAction][value=' + ((d.action === 'tarpit') ? 'tarpit' : 'drop') + ']').prop('checked', true);
             $('#pbTipIn').val(pbTip); $('#pbTportIn').val(pbTports);
@@ -70,6 +105,7 @@ PROBAN.settings = (function () {
             if (!tip) { $('#pbSaveMsg').text(T.needIp); return; }
             if (!validate.isPrivateIp(tip)) { $('#pbSaveMsg').text(T.notPrivate); return; }
         }
+        if (wanMode() === 'manual' && !wanPicks.length) { $('#pbSaveMsg').text(T.wanPickOne); return; }
         var tip6 = $('#pbTip6In').val().trim();
         if (tip6 && !validate.isPrivateIp(tip6)) { $('#pbSaveMsg').text(T.notPrivate); return; }
         var v6agg = parseInt($('#pbV6Agg').val(), 10); if (isNaN(v6agg)) v6agg = 4;
@@ -110,7 +146,8 @@ PROBAN.settings = (function () {
             suricata_priority_severity: parseInt($('#pbSuriSeverity').val(), 10) || 1,
             suricata_priority_secs: parseInt($('#pbSuriMinimum').val(), 10) || 1800,
             suricata_priority_sids: $('#pbSuriSids').val().trim(),
-            wan_if: $('#pbWanIf').val().trim(),
+            wan_mode: wanMode(),
+            wan_interfaces: wanMode() === 'manual' ? wanPicks : [],
             protected_ports: $('#pbProtPorts').val().trim(),
             action: ($('input[name=pbAction]:checked').val() === 'tarpit') ? 'tarpit' : 'drop',
             tarpit_ip: $('#pbTipIn').val().trim() || pbTip,
@@ -146,6 +183,16 @@ PROBAN.settings = (function () {
         $('#pbDetectPortscan').on('change', updatePortscanUI);
         $('#pbDetectV6Rotation').on('change', updateV6RotationUI);
         $('#pbSettingsBtn').on('click', open);
+        // Switching to Manual starts from what Automatic picked, so it's an edit, not a blank slate.
+        $(document).on('change', 'input[name=pbWanMode]', function () {
+            if (wanMode() === 'manual' && !wanPicks.length) wanPicks = wanAuto();
+            renderWan();
+        });
+        $(document).on('change', '.pb-wan-pick', function () {
+            var name = $(this).attr('data-name');
+            wanPicks = wanPicks.filter(function (x) { return x !== name; });
+            if ($(this).prop('checked')) wanPicks.push(name);
+        });
         $('#pbSaveBtn').on('click', save);
         // Enabling demo mode requires an explicit acknowledgement. Checking the box
         // pops the modal; confirming keeps it checked, cancelling reverts it. (The

@@ -26,7 +26,8 @@ class SettingsController extends ApiControllerBase
         return [
             "enabled" => (int)((string)$mdl->enabled),
             "dry_run" => (int)((string)$mdl->dry_run),
-            "wan_if" => (string)$mdl->wan_if,
+            "wan_mode" => ((string)$mdl->wan_mode === "manual") ? "manual" : "auto",
+            "wan_interfaces" => array_values(array_filter(explode(",", (string)$mdl->wan_interfaces), "strlen")),
             "protected_ports" => (string)$mdl->protected_ports,
             "detect_syn" => ((string)$mdl->detect_syn === "0") ? 0 : 1,
             "detect_udp" => (int)((string)$mdl->detect_udp),
@@ -84,7 +85,16 @@ class SettingsController extends ApiControllerBase
 
         $mdl->enabled = $req->getPost("enabled", "int", 1) ? "1" : "0";
         $mdl->dry_run = $req->getPost("dry_run", "int", 1) ? "1" : "0";
-        $mdl->wan_if = trim((string)$req->getPost("wan_if", "string", ""));
+        $mdl->wan_mode = ($req->getPost("wan_mode", "string", "auto") === "manual") ? "manual" : "auto";
+        $picked = $req->getPost("wan_interfaces");
+        if (!is_array($picked)) {
+            $picked = preg_split('/[,\s]+/', (string)$picked, -1, PREG_SPLIT_NO_EMPTY);
+        }
+        $picked = array_values(array_unique(array_filter(array_map('trim', $picked), 'strlen')));
+        $mdl->wan_interfaces = implode(",", $picked);
+        if ((string)$mdl->wan_mode === "manual" && count($picked) === 0) {
+            $errors[] = "pick at least one WAN interface, or switch WAN interfaces to Automatic";
+        }
         $mdl->protected_ports = trim((string)$req->getPost("protected_ports", "string", ""));
         $mdl->detect_syn = $req->getPost("detect_syn", "int", ((string)$mdl->detect_syn === "0") ? 0 : 1) ? "1" : "0";
         $mdl->detect_udp = $req->getPost("detect_udp", "int", (int)((string)$mdl->detect_udp)) ? "1" : "0";
@@ -214,13 +224,89 @@ class SettingsController extends ApiControllerBase
         // a single fast engine pass that applies the new config now.
         $backend = new Backend();
         $backend->configdRun("template reload OPNsense/ProBAN");
-        $backend->configdRun("proban run");
+        // filter reload first: it also writes wan.json (the watched interfaces), which the
+        // one-shot engine run should already see.
         $backend->configdRun("filter reload");
+        $backend->configdRun("proban run");
 
         return [
             "status" => "ok",
             "enforcing" => ((string)$mdl->dry_run === "0" && (string)$mdl->enabled === "1"),
         ];
+    }
+
+    /**
+     * The WAN picker: every assigned interface, whether Automatic mode counts it as
+     * internet-facing, whether it is watched with the saved settings and by the running
+     * engine, and how much blocked internet traffic the engine has seen on it lately.
+     */
+    public function interfacesAction()
+    {
+        $config = Config::getInstance()->toArray();
+        $mdl = new General();
+        $general = [
+            "wan_mode" => (string)$mdl->wan_mode,
+            "wan_interfaces" => (string)$mdl->wan_interfaces,
+        ];
+        $watched = Helper::watchedNames($general, $config["interfaces"] ?? []);
+        $engine = @json_decode((string)@file_get_contents(self::WAN_FILE), true);
+        $engineDevices = is_array($engine) && is_array($engine["devices"] ?? null) ? $engine["devices"] : [];
+        $activity = $this->activity();
+        $rows = [];
+        foreach (Helper::interfaceRows($config["interfaces"] ?? []) as $row) {
+            $hour = 0;
+            $last = 0;
+            foreach ($row["devices"] as $device) {
+                $hour += $activity[$device]["hour"] ?? 0;
+                $last = max($last, $activity[$device]["last"] ?? 0);
+            }
+            $rows[] = [
+                "name" => $row["name"],
+                "descr" => $row["descr"],
+                "device" => $row["device"],
+                "enabled" => $row["enabled"],
+                "auto" => $row["auto"],
+                "watched" => in_array($row["name"], $watched, true),
+                "engine" => count(array_intersect($row["devices"], $engineDevices)) > 0,
+                "blocked_hour" => $hour,
+                "last_blocked" => $last,
+            ];
+        }
+        return ["mode" => $general["wan_mode"] === "manual" ? "manual" : "auto", "interfaces" => $rows];
+    }
+
+    const WAN_FILE = "/usr/local/opnsense/scripts/OPNsense/Parabolic/wan.json";
+
+    /**
+     * Per device: blocked inbound packets from internet sources in the last hour, and when
+     * the last one was seen (the engine's iface_activity state, 10-minute buckets).
+     */
+    private function activity()
+    {
+        $path = "/var/log/parabolic/offenders.db";
+        if (!file_exists($path)) {
+            return [];
+        }
+        try {
+            $db = new \SQLite3($path, SQLITE3_OPEN_READONLY);
+            $db->busyTimeout(3000);
+            $raw = (string)@$db->querySingle("SELECT v FROM state WHERE k='iface_activity'");
+            $db->close();
+        } catch (\Throwable $e) {
+            return [];
+        }
+        $since = time() - 3600;
+        $out = [];
+        foreach ((array)@json_decode($raw, true) as $device => $info) {
+            $hour = 0;
+            foreach ((array)($info["buckets"] ?? []) as $start => $count) {
+                if ((int)$start + 600 > $since) {
+                    $hour += (int)$count;
+                }
+            }
+            $out[$device] = ["hour" => $hour, "last" => (int)($info["last"] ?? 0)];
+        }
+        return $out;
     }
 
     private function validCidr($cidr)

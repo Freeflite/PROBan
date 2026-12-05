@@ -208,12 +208,14 @@ Give the box a private IP ProBAN can reach (e.g. a honeypot-DMZ `10.66.66.10`). 
 
 In **Reporting → ProBAN → Settings**:
 
-- **Enable**, and set the **WAN interface** to your physical uplink (not a WireGuard iface).
+- **Enable**. **WAN interfaces** can stay on **Automatic**: it watches every internet-facing interface (the WAN, plus any second or failover uplink) and leaves VPN interfaces out. Use **Manual** to tick them yourself; the list shows how much blocked internet traffic each interface is getting.
 - **Action → Tarpit** (or Honeypot); set **Target IP** to the TinyPit box and **Port(s)** to `3333`.
   *(one port = tarpit · comma-list `22,23,443` = honeypot preserving those ports · empty = honeypot on all)*
 - *(optional)* **Protected ports** for any inbound TCP services you run (e.g. `1194, 443`).
 
-Save. ProBAN writes the model to `config.xml`, regenerates `config.json`, restarts the engine, and its `plugins.inc.d` hook lays down the `rdr` that funnels banned IPs into TinyPit — no hand-edited rules.
+Save. ProBAN writes the model to `config.xml`, regenerates `config.json`, restarts the engine, and its `plugins.inc.d` hook lays down the `rdr` that funnels banned IPs into TinyPit on each watched interface — no hand-edited rules.
+
+If blocked internet traffic arrives only on interfaces ProBAN isn't watching, or there is nothing to watch, the dashboard says so (**Not reading blocked traffic**) instead of sitting at zero.
 
 ### 4. Watch it work
 
@@ -231,9 +233,9 @@ This keeps real users from being treated as offenders while still escalating ban
 
 IPv6 is fully supported for tarpit/honeypot/blackhole (including pass/in knock detection when a v6 target is set) with the same logic, plus /64 aggregation.
 
-Set the WAN interface to your physical untrusted uplink (not a WireGuard interface). VPN tunnel client IPs (private ranges or CGNAT) are protected by the built-in SAFETY ranges + your allowlist. See `proban/config.py:SAFETY`.
+Automatic mode never picks VPN interfaces (WireGuard, OpenVPN, IPsec); in Manual mode, tick your untrusted uplinks only. VPN tunnel client IPs (private ranges or CGNAT) are protected by the built-in SAFETY ranges + your allowlist. See `proban/config.py:SAFETY`.
 
-The Protected ports field appears in Settings under "Detection sources" (alongside the WAN interface field). The offenders table above the dashboard also has an IPv4/IPv6/Both filter and pagination controls (25/50/100/custom/ALL) that preserve column sorting.
+The Protected ports field appears in Settings under "Detection sources". The offenders table above the dashboard also has an IPv4/IPv6/Both filter and pagination controls (25/50/100/custom/ALL) that preserve column sorting.
 
 ## Efficient PF table updates
 

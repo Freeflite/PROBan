@@ -28,6 +28,7 @@ def run_cycle(cfg, c, maintenance=True):
             for t in (cfg.pf_table, cfg.pf_table_drop, cfg.pf_table6, cfg.pf_table_drop6):
                 enforce.synctable(t, [], c)
         enforce.poll_counters(cfg, c, now)
+        store.ss(c, "wan_warning", "")
         c.commit()
         print("engine DISABLED (blocks flushed)")
         return
@@ -68,6 +69,7 @@ def run_cycle(cfg, c, maintenance=True):
         return
     npf = enforce.poll_counters(cfg, c, now)
     enforce.repair_tables(cfg, c, now)
+    store.ss(c, "wan_warning", ingest.wan_warning(cfg, now, c))
     counter_error = store.gs(c, "counter_error")
     if counter_error:
         c.commit()
@@ -94,10 +96,11 @@ def run_cycle(cfg, c, maintenance=True):
     v6n = f" v6={len(v6set)}" if v6set else ""
     pferr = store.gs(c, "pf_error") if em == "DEGRADED" else ""
     cwarn = store.gs(c, "counter_warning")
+    wwarn = store.gs(c, "wan_warning")
     print(f"ingested fw={nf} suri={ns} pf={npf} | offenders={tot} active={len(active)}{bh}{v6n} "
             f"step={cfg.step} mult={cfg.mult} maxban={int(cfg.maxban)}s decay={int(cfg.damt)}/{int(cfg.dint)}s "
             f"backlog={backlog}B | {em}" + (f" | pf degraded: {pferr}" if pferr else "")
-            + (f" | {cwarn}" if cwarn else ""))
+            + (f" | {cwarn}" if cwarn else "") + (f" | {wwarn}" if wwarn else ""))
 
 
 def file_signature(path):

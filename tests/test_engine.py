@@ -1998,5 +1998,114 @@ class LogResolution(unittest.TestCase):
         self.assertEqual(ingest.resolve_log(latest), latest)
 
 
+class WanInterfaces(unittest.TestCase):
+    """Which filter-log interfaces the engine reads (wan.json from the firewall hook, or the
+    pre-0.1.8 wan_if), per-interface blocked-traffic activity, and the warning that keeps a
+    wrong WAN choice from failing silently (issue #14)."""
+
+    WATCH = {"mode": "auto", "interfaces": ["wan", "opt5"], "devices": ["igc0", "ue0"],
+             "all": [{"name": "wan", "descr": "WAN", "device": "igc0"},
+                     {"name": "lan", "descr": "LAN", "device": "igc1"},
+                     {"name": "opt5", "descr": "Starlink", "device": "ue0"},
+                     {"name": "opt7", "descr": "DMZ", "device": "vlan0.66"}]}
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.path = os.path.join(self.directory.name, "filter.log")
+        self.cfg = make_cfg(fwlog=self.path, wan_if="", wan=self.WATCH)
+        self.connection = store.db(self.cfg)
+        self.addCleanup(self.connection.close)
+
+    @staticmethod
+    def line(device, source="203.0.113.5", action="block"):
+        return (f"x TS h [x] 21,,,trk,{device},match,{action},in,4,0x0,,64,1,0,DF,6,tcp,60,"
+                f"{source},192.0.2.1,54321,23,0,S,,\n")
+
+    def write(self, *lines):
+        with open(self.path, "a") as handle:
+            handle.writelines(lines)
+
+    def test_load_reads_wan_json_next_to_config_json(self):
+        with open(os.path.join(self.directory.name, "config.json"), "w") as handle:
+            json.dump({"wan_if": "old0"}, handle)
+        self.assertEqual(config.load(self.directory.name).wan_devices, frozenset({"old0"}))
+        with open(os.path.join(self.directory.name, "wan.json"), "w") as handle:
+            json.dump(self.WATCH, handle)
+        cfg = config.load(self.directory.name)
+        self.assertEqual(cfg.wan_devices, frozenset({"igc0", "ue0"}))
+        self.assertEqual((cfg.wan_source, cfg.wan_mode), ("watch", "auto"))
+        self.assertEqual(config.wan_label(cfg, "ue0"), "Starlink (ue0)")
+        self.assertEqual(config.wan_label(cfg, "em9"), "em9")
+
+    def test_without_wan_json_the_old_device_setting_still_works(self):
+        cfg = make_cfg(wan_if="vtnet1")
+        self.assertEqual((cfg.wan_devices, cfg.wan_source), (frozenset({"vtnet1"}), "legacy"))
+        cfg = make_cfg(wan_if="")
+        self.assertEqual((cfg.wan_devices, cfg.wan_source), (frozenset(), "none"))
+        cfg = make_cfg(wan_if="vtnet1", wan={"mode": "manual", "devices": []})
+        self.assertEqual((cfg.wan_devices, cfg.wan_source, cfg.wan_mode), (frozenset(), "watch", "manual"))
+
+    def test_every_watched_interface_is_read_and_others_are_not(self):
+        self.write(self.line("igc0", "203.0.113.5"), self.line("ue0", "203.0.113.6"),
+                   self.line("igc1", "203.0.113.7"))
+        self.assertEqual(ingest.ingest_fwlog(self.cfg, self.connection, 1000), 2)
+        offenders = dict(self.connection.execute("SELECT ip, hits FROM offenders"))
+        self.assertEqual(offenders, {"203.0.113.5": 1, "203.0.113.6": 1})
+        reasons = {row[0] for row in self.connection.execute("SELECT reason FROM events")}
+        self.assertTrue(any("blocked on ue0" in reason for reason in reasons), reasons)
+
+    def test_activity_counts_blocked_internet_traffic_on_every_interface(self):
+        self.write(self.line("igc0"), self.line("igc1"), self.line("igc1"),
+                   self.line("igc1", source="192.168.1.20"),          # private: not internet traffic
+                   self.line("igc1", action="pass"))                  # passed: not blocked
+        ingest.ingest_fwlog(self.cfg, self.connection, 1000)
+        self.assertEqual(ingest.hourly_activity(self.connection, 1000), {"igc0": 1, "igc1": 2})
+        stored = json.loads(store.gs(self.connection, "iface_activity"))
+        self.assertEqual(stored["igc1"]["last"], 1000)
+
+    def test_activity_is_bucketed_and_forgotten_after_an_hour(self):
+        ingest.record_activity(self.connection, {"igc0": 3}, 1000)
+        ingest.record_activity(self.connection, {"igc0": 2}, 1000 + ingest.ACTIVITY_BUCKET)
+        self.assertEqual(ingest.hourly_activity(self.connection, 1000 + ingest.ACTIVITY_BUCKET), {"igc0": 5})
+        later = 1000 + ingest.ACTIVITY_KEEP + ingest.ACTIVITY_BUCKET
+        self.assertEqual(ingest.hourly_activity(self.connection, later), {"igc0": 2})
+        ingest.record_activity(self.connection, {"igc1": 1}, later + ingest.ACTIVITY_KEEP)
+        self.assertEqual(set(json.loads(store.gs(self.connection, "iface_activity"))), {"igc1"})
+
+    def test_no_warning_while_watched_interfaces_see_traffic_or_nothing_is_seen(self):
+        self.assertEqual(ingest.wan_warning(self.cfg, 1000, self.connection), "")
+        ingest.record_activity(self.connection, {"ue0": 1, "igc1": 500}, 1000)
+        self.assertEqual(ingest.wan_warning(self.cfg, 1000, self.connection), "")
+
+    def test_warns_when_blocked_traffic_arrives_only_on_an_unwatched_interface(self):
+        ingest.record_activity(self.connection, {"igc1": ingest.WAN_WARN_MIN - 1}, 1000)
+        self.assertEqual(ingest.wan_warning(self.cfg, 1000, self.connection), "")
+        ingest.record_activity(self.connection, {"igc1": 1, "vlan0.66": 40}, 1000)
+        warning = ingest.wan_warning(self.cfg, 1000, self.connection)
+        self.assertIn("DMZ (vlan0.66) (40 packets in the last hour)", warning)
+        self.assertIn("watching Starlink (ue0), WAN (igc0)", warning)
+        self.assertIn("Settings → WAN interfaces", warning)
+
+    def test_warns_when_there_is_nothing_to_watch(self):
+        none = make_cfg(wan_if="")
+        self.assertIn("doesn't know which interface", ingest.wan_warning(none, 1000, self.connection))
+        manual = make_cfg(wan={"mode": "manual", "devices": []})
+        self.assertIn("No WAN interface is selected", ingest.wan_warning(manual, 1000, self.connection))
+        automatic = make_cfg(wan={"mode": "auto", "devices": []})
+        self.assertIn("found no internet-facing interface", ingest.wan_warning(automatic, 1000, self.connection))
+        off = make_cfg(wan_if="", sources={"firewall": False, "suricata": True})
+        self.assertEqual(ingest.wan_warning(off, 1000, self.connection), "")
+
+    def test_maintenance_stores_the_warning_for_the_dashboard(self):
+        cfg = make_cfg(fwlog=self.path, wan_if="", wan=self.WATCH, sources={"firewall": True, "suricata": False})
+        self.write(*[self.line("igc1")] * 12)
+        with patch("proban.enforce.subprocess.run",
+                   return_value=subprocess.CompletedProcess([], 0, stdout="", stderr="")), \
+                patch("builtins.print"):
+            engine.run_cycle(cfg, self.connection)
+        self.assertIn("LAN (igc1)", store.gs(self.connection, "wan_warning"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

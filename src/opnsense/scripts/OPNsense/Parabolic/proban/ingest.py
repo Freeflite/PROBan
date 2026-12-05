@@ -5,6 +5,7 @@ import os
 import time
 
 from . import rules, store
+from .config import wan_label
 
 MAX_LINES = 1000
 MAX_BYTES = 1024 * 1024
@@ -107,8 +108,86 @@ def parse_ts(s, default):
         return default
 
 
+ACTIVITY_BUCKET = 600        # iface_activity: 10-minute buckets...
+ACTIVITY_KEEP = 3600         # ...kept for an hour
+WAN_WARN_MIN = 10            # blocked packets/hour on an unwatched interface before warning
+
+
+def record_activity(c, seen, now):
+    """Add this batch's blocked-internet-packet counts ({device: n}) to the iface_activity
+    state the WAN picker and the unwatched-interface warning read."""
+    if not seen:
+        return
+    try:
+        activity = json.loads(store.gs(c, "iface_activity", "{}") or "{}")
+    except ValueError:
+        activity = {}
+    if not isinstance(activity, dict):
+        activity = {}
+    bucket = str(now - now % ACTIVITY_BUCKET)
+    for device, count in seen.items():
+        info = activity.get(device) if isinstance(activity.get(device), dict) else {}
+        buckets = info.get("buckets") if isinstance(info.get("buckets"), dict) else {}
+        buckets[bucket] = int(buckets.get(bucket, 0)) + count
+        activity[device] = {"last": now, "buckets": buckets}
+    cutoff = now - ACTIVITY_KEEP
+    for device in list(activity):
+        info = activity[device] if isinstance(activity[device], dict) else {}
+        buckets = {k: v for k, v in (info.get("buckets") or {}).items()
+                   if str(k).isdigit() and int(k) + ACTIVITY_BUCKET > cutoff}
+        if buckets:
+            info["buckets"] = buckets
+        else:
+            del activity[device]
+    store.ss(c, "iface_activity", json.dumps(activity, sort_keys=True))
+
+
+def hourly_activity(c, now):
+    """{device: blocked internet packets in the last hour}."""
+    try:
+        activity = json.loads(store.gs(c, "iface_activity", "{}") or "{}")
+    except ValueError:
+        return {}
+    cutoff = now - ACTIVITY_KEEP
+    totals = {}
+    for device, info in (activity.items() if isinstance(activity, dict) else ()):
+        buckets = info.get("buckets") if isinstance(info, dict) else None
+        totals[device] = sum(int(v) for k, v in (buckets or {}).items()
+                             if str(k).isdigit() and int(k) + ACTIVITY_BUCKET > cutoff)
+    return totals
+
+
+def wan_warning(cfg, now, c):
+    """Why ProBAN isn't reading blocked traffic, or "" when it is (or can't tell yet):
+    no interface to watch, or blocked internet traffic arriving only on interfaces it
+    doesn't watch. Shown on the dashboard so a wrong WAN choice can't fail silently (#14)."""
+    if not cfg.sources.get("firewall", True):
+        return ""
+    where = "Settings → WAN interfaces"
+    if not cfg.wan_devices:
+        if cfg.wan_source == "none":
+            return (f"ProBAN doesn't know which interface faces the internet yet, so it isn't reading "
+                    f"any blocked traffic. Open {where} and save.")
+        if cfg.wan_mode == "manual":
+            return f"No WAN interface is selected, so ProBAN isn't reading any blocked traffic. Pick one under {where}."
+        return (f"ProBAN found no internet-facing interface, so it isn't reading any blocked traffic. "
+                f"Pick the right one under {where} (Manual).")
+    hourly = hourly_activity(c, now)
+    if any(hourly.get(device) for device in cfg.wan_devices):
+        return ""
+    elsewhere = sorted(((count, device) for device, count in hourly.items()
+                        if device not in cfg.wan_devices and count >= WAN_WARN_MIN), reverse=True)
+    if not elsewhere:
+        return ""
+    count, device = elsewhere[0]
+    watching = ", ".join(sorted(wan_label(cfg, d) for d in cfg.wan_devices))
+    return (f"Blocked internet traffic is arriving on {wan_label(cfg, device)} ({count} packets in the "
+            f"last hour), but ProBAN is watching {watching}, which has seen none. Check {where}.")
+
+
 def ingest_fwlog(cfg, c, now, pending=None):
     events = []
+    seen = {}
     for line in read_lines(c, cfg.fwlog, "fw_offset"):
         if (",block,in," not in line) and (",pass,in," not in line):
             continue
@@ -116,9 +195,9 @@ def ingest_fwlog(cfg, c, now, pending=None):
         ets = parse_ts(sp[1], now) if len(sp) > 1 else now
         i = line.rfind("] ")
         p2 = (line[i + 2:] if i >= 0 else line).split(",")
-        if (len(p2) < 9 or p2[4] != cfg.wan_if or p2[7] != "in"
-                or p2[6] not in ("block", "pass")):
+        if len(p2) < 9 or p2[7] != "in" or p2[6] not in ("block", "pass"):
             continue
+        device = p2[4]
         ver = p2[8]
         if ver == "4":
             if len(p2) < 23:
@@ -133,6 +212,10 @@ def ingest_fwlog(cfg, c, now, pending=None):
         else:
             continue
         if not src or rules.allowed(cfg, src):
+            continue
+        if p2[6] == "block":
+            seen[device] = seen.get(device, 0) + 1
+        if device not in cfg.wan_devices:
             continue
 
         dport_int = int(dport) if str(dport).strip().isdigit() else -1
@@ -180,12 +263,13 @@ def ingest_fwlog(cfg, c, now, pending=None):
                 continue
             if cfg.tarpit_port_set and dport_int not in cfg.tarpit_port_set:
                 continue
-            events.append((src, "tarpit", f"tarpit knock: {probe} to {destination} on {cfg.wan_if}", ets))
+            events.append((src, "tarpit", f"tarpit knock: {probe} to {destination} on {device}", ets))
         else:
             scan_target = (dst, protocol, dport_int) if cfg.detect_portscan or rotation else None
             category = source if detected else ("portscan" if cfg.detect_portscan else "ipv6-rotation")
             events.append((src, category,
-                           f"{probe} to {destination} blocked on {cfg.wan_if}", ets, 0, scan_target))
+                           f"{probe} to {destination} blocked on {device}", ets, 0, scan_target))
+    record_activity(c, seen, now)
     return store.record_many(cfg, c, events, pending)
 
 
