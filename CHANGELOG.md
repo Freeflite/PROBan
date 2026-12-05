@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.1.8
+
+### Fixed
+- **ProBAN could sit at zero, reading none of the blocked traffic, with no error (#14).**
+  The engine only counts filter-log lines from the interface named in Settings, and that
+  setting was a device name typed by hand (`igc0`, `pppoe0`, ...) with no default. Left
+  blank or wrong (after a reinstall, a NIC change, or a PPPoE WAN), every line was skipped
+  and the dashboard stayed empty while the firewall itself was blocking plenty.
+
+### Changed
+- **WAN interfaces: Automatic or Manual.** The typed device name is replaced by a mode
+  setting. **Automatic** (the default) watches every internet-facing interface: the WAN,
+  plus any interface with an upstream gateway or a DHCP/PPPoE/DHCPv6/SLAAC address, so a
+  second or failover WAN is covered too. VPN interfaces are left out. **Manual** watches
+  the interfaces you tick. Settings lists every assigned interface with how much blocked
+  internet traffic it got in the last hour and which ones the engine is watching now.
+  The list is worked out on every firewall reload, so a reassigned or added WAN is picked
+  up without touching ProBAN.
+- **Tarpit/honeypot redirects cover every watched interface** (previously only `wan`).
+- **Upgrades keep working setups.** An empty or stale device name becomes Automatic; a
+  device on an internet-facing interface becomes Automatic too; a device on some other
+  assigned interface stays watched as a Manual pick.
+
+### Added
+- **"Not reading blocked traffic" dashboard warning** when blocked internet traffic arrives
+  only on interfaces ProBAN isn't watching (10+ packets in the last hour), or when there
+  is no interface to watch. The same text is in the engine's log line.
+
 ## 0.1.7
 
 ### Fixed
